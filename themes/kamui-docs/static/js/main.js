@@ -1703,7 +1703,24 @@ async function initDocMenuTable() {
         matrixSelection: null,
         composeImportance: 'medium',
         composeUrgency: 'medium',
-        expandedTaskIds: new Set()
+        expandedTaskIds: new Set(),
+        // ポモドーロタイマーの状態
+        pomodoro: {
+          isRunning: false,
+          mode: 'work', // 'work' | 'break' | 'longBreak'
+          remainingSeconds: 25 * 60, // デフォルト25分
+          totalSeconds: 25 * 60,
+          currentTaskId: null,
+          sessionCount: 0, // 完了したポモドーロ数
+          todayPomodoros: 0, // 今日完了したポモドーロ数
+          workDuration: 25 * 60, // 作業時間（秒）
+          breakDuration: 5 * 60, // 休憩時間（秒）
+          longBreakDuration: 15 * 60, // 長い休憩時間（秒）
+          longBreakInterval: 4, // 長い休憩までのポモドーロ数
+          autoStartBreak: false, // 自動で休憩を開始
+          autoStartWork: false, // 自動で作業を開始
+          notificationsEnabled: false // 通知の有効化
+        }
       };
       const taskLogsCache = Object.create(null);
       let modelToggleEl = null;
@@ -3412,6 +3429,18 @@ async function initDocMenuTable() {
       <div class="taskboard-header">
         <div class="tb-title">エージェントタスク</div>
         <div class="tb-sync-status info" id="taskboardSyncStatus" aria-live="polite" aria-hidden="true"></div>
+        <div class="tb-pomodoro" id="taskboardPomodoro">
+          <div class="tb-pomodoro-display" id="pomodoroDisplay">
+            <div class="tb-pomodoro-time" id="pomodoroTime">25:00</div>
+            <div class="tb-pomodoro-mode" id="pomodoroMode">作業</div>
+          </div>
+          <div class="tb-pomodoro-controls">
+            <button type="button" id="pomodoroStart" class="tb-pomodoro-btn" title="開始"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M4 2l10 6-10 6V2z"/></svg></button>
+            <button type="button" id="pomodoroPause" class="tb-pomodoro-btn" style="display:none" title="一時停止"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="2" width="3" height="12"/><rect x="9" y="2" width="3" height="12"/></svg></button>
+            <button type="button" id="pomodoroReset" class="tb-pomodoro-btn" title="リセット"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 2a6 6 0 0 0-5.29 3.1l-1.1-1.1v3.5h3.5L3.5 5.88A4.5 4.5 0 1 1 3.5 10.5H2A6 6 0 1 0 8 2z"/></svg></button>
+            <button type="button" id="pomodoroStats" class="tb-pomodoro-btn" title="統計"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="10" width="3" height="4"/><rect x="6.5" y="6" width="3" height="8"/><rect x="11" y="3" width="3" height="11"/></svg></button>
+          </div>
+        </div>
         <div class="tb-header-toggles">
           <button type="button" id="taskboardHeatmapToggle" class="tb-heatmap-toggle" aria-expanded="false"><span class="tb-toggle-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="4" height="4" rx="1"></rect><rect x="7" y="2" width="4" height="4" rx="1"></rect><rect x="12" y="2" width="2" height="4" rx="1"></rect><rect x="2" y="7" width="4" height="4" rx="1"></rect><rect x="7" y="7" width="4" height="4" rx="1"></rect><rect x="12" y="7" width="2" height="4" rx="1"></rect><rect x="2" y="12" width="4" height="2" rx="1"></rect><rect x="7" y="12" width="4" height="2" rx="1"></rect><rect x="12" y="12" width="2" height="2" rx="1"></rect></svg></span><span class="tb-toggle-label">ヒートマップ</span></button>
           <button type="button" id="taskboardMatrixToggle" class="tb-matrix-toggle" aria-expanded="false"><span class="tb-toggle-icon" aria-hidden="true"><svg viewBox="0 0 16 16" fill="currentColor"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"></rect><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"></rect><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"></rect><rect x="9" y="9" width="5.5" height="5.5" rx="1"></rect></svg></span><span class="tb-toggle-label">マトリクス</span></button>
@@ -3479,6 +3508,301 @@ async function initDocMenuTable() {
     const hideEl  = panel.querySelector('.tb-hide');
     modelToggleEl = panel.querySelector('#taskboardModelBadge');
     syncStatusEl = panel.querySelector('#taskboardSyncStatus');
+
+    // ポモドーロタイマーのDOM要素
+    const pomodoroTimeEl = panel.querySelector('#pomodoroTime');
+    const pomodoroModeEl = panel.querySelector('#pomodoroMode');
+    const pomodoroStartBtn = panel.querySelector('#pomodoroStart');
+    const pomodoroPauseBtn = panel.querySelector('#pomodoroPause');
+    const pomodoroResetBtn = panel.querySelector('#pomodoroReset');
+    const pomodoroStatsBtn = panel.querySelector('#pomodoroStats');
+    const pomodoroDisplayEl = panel.querySelector('#pomodoroDisplay');
+
+    let pomodoroInterval = null;
+
+    // ポモドーロタイマーの関数
+    function formatPomodoroTime(seconds) {
+      const mins = Math.floor(seconds / 60);
+      const secs = seconds % 60;
+      return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+
+    function updatePomodoroDisplay() {
+      if (!pomodoroTimeEl || !pomodoroModeEl || !pomodoroDisplayEl) return;
+
+      const p = state.pomodoro;
+      pomodoroTimeEl.textContent = formatPomodoroTime(p.remainingSeconds);
+
+      let modeText = '作業';
+      let modeClass = 'work';
+      if (p.mode === 'break') {
+        modeText = '休憩';
+        modeClass = 'break';
+      } else if (p.mode === 'longBreak') {
+        modeText = '長休憩';
+        modeClass = 'long-break';
+      }
+      pomodoroModeEl.textContent = modeText;
+
+      // クラスをリセットして現在のモードを追加
+      pomodoroDisplayEl.className = 'tb-pomodoro-display';
+      pomodoroDisplayEl.classList.add(`mode-${modeClass}`);
+      if (p.isRunning) {
+        pomodoroDisplayEl.classList.add('running');
+      }
+    }
+
+    function playPomodoroSound() {
+      // シンプルなビープ音（Web Audio API）
+      try {
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+
+        oscillator.frequency.value = 800;
+        oscillator.type = 'sine';
+
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.5);
+
+        oscillator.start(audioContext.currentTime);
+        oscillator.stop(audioContext.currentTime + 0.5);
+      } catch (err) {
+        console.warn('ポモドーロ音声再生エラー:', err);
+      }
+    }
+
+    function showPomodoroNotification(title, body) {
+      if (!state.pomodoro.notificationsEnabled) return;
+      if (!('Notification' in window)) return;
+
+      if (Notification.permission === 'granted') {
+        try {
+          new Notification(title, {
+            body: body,
+            icon: '/favicon.ico',
+            badge: '/favicon.ico',
+            tag: 'pomodoro-timer'
+          });
+        } catch (err) {
+          console.warn('通知エラー:', err);
+        }
+      }
+    }
+
+    function requestNotificationPermission() {
+      if (!('Notification' in window)) {
+        console.warn('このブラウザは通知をサポートしていません');
+        return;
+      }
+
+      if (Notification.permission === 'default') {
+        Notification.requestPermission().then(permission => {
+          if (permission === 'granted') {
+            state.pomodoro.notificationsEnabled = true;
+            schedulePersist();
+            showPomodoroNotification('通知が有効になりました', 'ポモドーロタイマーの通知を受け取ります');
+          }
+        });
+      } else if (Notification.permission === 'granted') {
+        state.pomodoro.notificationsEnabled = true;
+        schedulePersist();
+      }
+    }
+
+    function onPomodoroComplete() {
+      const p = state.pomodoro;
+      playPomodoroSound();
+
+      if (p.mode === 'work') {
+        // 作業セッション完了
+        p.sessionCount++;
+        p.todayPomodoros++;
+
+        // タスクに作業時間を記録
+        if (p.currentTaskId) {
+          const task = state.tasks.find(t => t.id === p.currentTaskId);
+          if (task) {
+            if (!task.pomodoroCount) task.pomodoroCount = 0;
+            if (!task.totalWorkSeconds) task.totalWorkSeconds = 0;
+            task.pomodoroCount++;
+            task.totalWorkSeconds += p.workDuration;
+            schedulePersist();
+          }
+        }
+
+        // 次は休憩か長い休憩か
+        const isLongBreak = p.sessionCount % p.longBreakInterval === 0;
+        if (isLongBreak) {
+          p.mode = 'longBreak';
+          p.remainingSeconds = p.longBreakDuration;
+          p.totalSeconds = p.longBreakDuration;
+          showPomodoroNotification('作業完了！', `長い休憩を取りましょう（${p.longBreakDuration / 60}分）`);
+        } else {
+          p.mode = 'break';
+          p.remainingSeconds = p.breakDuration;
+          p.totalSeconds = p.breakDuration;
+          showPomodoroNotification('作業完了！', `休憩しましょう（${p.breakDuration / 60}分）`);
+        }
+
+        if (p.autoStartBreak) {
+          // 自動で休憩を開始
+          p.isRunning = true;
+        } else {
+          p.isRunning = false;
+        }
+      } else {
+        // 休憩完了
+        p.mode = 'work';
+        p.remainingSeconds = p.workDuration;
+        p.totalSeconds = p.workDuration;
+        showPomodoroNotification('休憩終了！', `作業を再開しましょう（${p.workDuration / 60}分）`);
+
+        if (p.autoStartWork) {
+          p.isRunning = true;
+        } else {
+          p.isRunning = false;
+        }
+      }
+
+      updatePomodoroDisplay();
+      updatePomodoroButtons();
+      schedulePersist();
+    }
+
+    function tickPomodoro() {
+      const p = state.pomodoro;
+      if (!p.isRunning) return;
+
+      p.remainingSeconds--;
+
+      if (p.remainingSeconds <= 0) {
+        onPomodoroComplete();
+      }
+
+      updatePomodoroDisplay();
+    }
+
+    function startPomodoro() {
+      const p = state.pomodoro;
+      if (p.isRunning) return;
+
+      // 初回起動時に通知権限をリクエスト
+      if (!p.notificationsEnabled && Notification && Notification.permission === 'default') {
+        requestNotificationPermission();
+      }
+
+      p.isRunning = true;
+
+      if (!pomodoroInterval) {
+        pomodoroInterval = setInterval(tickPomodoro, 1000);
+      }
+
+      updatePomodoroDisplay();
+      updatePomodoroButtons();
+      schedulePersist();
+    }
+
+    function pausePomodoro() {
+      const p = state.pomodoro;
+      p.isRunning = false;
+
+      updatePomodoroDisplay();
+      updatePomodoroButtons();
+      schedulePersist();
+    }
+
+    function resetPomodoro() {
+      const p = state.pomodoro;
+      p.isRunning = false;
+      p.mode = 'work';
+      p.remainingSeconds = p.workDuration;
+      p.totalSeconds = p.workDuration;
+      p.currentTaskId = null;
+
+      updatePomodoroDisplay();
+      updatePomodoroButtons();
+      schedulePersist();
+    }
+
+    function updatePomodoroButtons() {
+      if (!pomodoroStartBtn || !pomodoroPauseBtn) return;
+
+      if (state.pomodoro.isRunning) {
+        pomodoroStartBtn.style.display = 'none';
+        pomodoroPauseBtn.style.display = '';
+      } else {
+        pomodoroStartBtn.style.display = '';
+        pomodoroPauseBtn.style.display = 'none';
+      }
+    }
+
+    function showPomodoroStats() {
+      const p = state.pomodoro;
+      const totalMinutes = Math.floor(p.sessionCount * p.workDuration / 60);
+      const hours = Math.floor(totalMinutes / 60);
+      const minutes = totalMinutes % 60;
+
+      let statsHTML = `
+        <div class="pomodoro-stats-modal">
+          <h3>ポモドーロ統計</h3>
+          <div class="stats-grid">
+            <div class="stat-item">
+              <div class="stat-value">${p.todayPomodoros}</div>
+              <div class="stat-label">今日のポモドーロ</div>
+            </div>
+            <div class="stat-item">
+              <div class="stat-value">${p.sessionCount}</div>
+              <div class="stat-label">合計ポモドーロ</div>
+            </div>
+            <div class="stat-item">
+              <div class="stat-value">${hours}h ${minutes}m</div>
+              <div class="stat-label">合計作業時間</div>
+            </div>
+          </div>
+          <div class="stats-tasks">
+            <h4>タスク別作業時間</h4>
+            ${state.tasks.filter(t => t.pomodoroCount > 0).map(task => `
+              <div class="stats-task-item">
+                <div class="stats-task-name">${escapeHtml(task.prompt || task.command || 'タスク')}</div>
+                <div class="stats-task-time">${task.pomodoroCount} ポモドーロ (${Math.floor(task.totalWorkSeconds / 60)}分)</div>
+              </div>
+            `).join('') || '<p>タスクの作業時間記録はありません</p>'}
+          </div>
+          <button type="button" class="stats-close-btn">閉じる</button>
+        </div>
+      `;
+
+      const modal = document.createElement('div');
+      modal.className = 'pomodoro-stats-overlay';
+      modal.innerHTML = statsHTML;
+      document.body.appendChild(modal);
+
+      const closeBtn = modal.querySelector('.stats-close-btn');
+      closeBtn?.addEventListener('click', () => {
+        document.body.removeChild(modal);
+      });
+
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+          document.body.removeChild(modal);
+        }
+      });
+    }
+
+    // ポモドーロイベントリスナー
+    pomodoroStartBtn?.addEventListener('click', startPomodoro);
+    pomodoroPauseBtn?.addEventListener('click', pausePomodoro);
+    pomodoroResetBtn?.addEventListener('click', resetPomodoro);
+    pomodoroStatsBtn?.addEventListener('click', showPomodoroStats);
+
+    // 初期表示
+    updatePomodoroDisplay();
+    updatePomodoroButtons();
+
     updateSyncStatusFromState('info');
     updateModelBadge();
     if (importanceEl) {
@@ -5884,7 +6208,259 @@ async function initDocMenuTable() {
       
       console.log('\n復元するには: window.kamuiTaskBoardRecover()');
     };
-    
+
+    // コナミコマンド & アチーブメントシステム
+    const KONAMI_CODE = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a'];
+    let konamiIndex = 0;
+    const ACHIEVEMENT_STORAGE_KEY = 'kamui_achievements';
+
+    // アチーブメントデータ
+    const achievements = {
+      firstPomodoro: { id: 'firstPomodoro', name: '初めてのポモドーロ', description: 'ポモドーロタイマーを初めて完了', unlocked: false },
+      pomodoro10: { id: 'pomodoro10', name: 'ポモドーロマスター', description: '10個のポモドーロを完了', unlocked: false },
+      pomodoro100: { id: 'pomodoro100', name: 'ポモドーロレジェンド', description: '100個のポモドーロを完了', unlocked: false },
+      taskCreator: { id: 'taskCreator', name: 'タスクマスター', description: '最初のタスクを作成', unlocked: false },
+      task100: { id: 'task100', name: 'タスクコレクター', description: '100個のタスクを作成', unlocked: false },
+      earlyBird: { id: 'earlyBird', name: '早起き鳥', description: '午前6時前にタスクを完了', unlocked: false },
+      nightOwl: { id: 'nightOwl', name: '夜更かし', description: '午後11時以降にタスクを完了', unlocked: false },
+      weekStreak: { id: 'weekStreak', name: '一週間連続', description: '7日連続でポモドーロを完了', unlocked: false },
+      konamiCode: { id: 'konamiCode', name: 'コナミコマンド発見', description: '隠しコマンドを入力', unlocked: false }
+    };
+
+    // アチーブメントの読み込み
+    function loadAchievements() {
+      try {
+        const saved = localStorage.getItem(ACHIEVEMENT_STORAGE_KEY);
+        if (saved) {
+          const data = JSON.parse(saved);
+          Object.keys(achievements).forEach(key => {
+            if (data[key]) {
+              achievements[key].unlocked = data[key].unlocked || false;
+              achievements[key].unlockedAt = data[key].unlockedAt || null;
+            }
+          });
+        }
+      } catch (err) {
+        console.warn('アチーブメントの読み込みエラー:', err);
+      }
+    }
+
+    // アチーブメントの保存
+    function saveAchievements() {
+      try {
+        localStorage.setItem(ACHIEVEMENT_STORAGE_KEY, JSON.stringify(achievements));
+      } catch (err) {
+        console.warn('アチーブメントの保存エラー:', err);
+      }
+    }
+
+    // アチーブメントのアンロック
+    function unlockAchievement(achievementId) {
+      const achievement = achievements[achievementId];
+      if (!achievement || achievement.unlocked) return;
+
+      achievement.unlocked = true;
+      achievement.unlockedAt = new Date().toISOString();
+      saveAchievements();
+
+      // アチーブメント通知を表示
+      showAchievementNotification(achievement);
+    }
+
+    // アチーブメント通知
+    function showAchievementNotification(achievement) {
+      const notification = document.createElement('div');
+      notification.className = 'achievement-notification';
+      notification.innerHTML = `
+        <div class="achievement-icon">🏆</div>
+        <div class="achievement-content">
+          <div class="achievement-title">アチーブメント獲得！</div>
+          <div class="achievement-name">${escapeHtml(achievement.name)}</div>
+          <div class="achievement-desc">${escapeHtml(achievement.description)}</div>
+        </div>
+      `;
+      document.body.appendChild(notification);
+
+      // アニメーション
+      setTimeout(() => notification.classList.add('show'), 100);
+      setTimeout(() => {
+        notification.classList.remove('show');
+        setTimeout(() => document.body.removeChild(notification), 300);
+      }, 5000);
+
+      // 音を鳴らす
+      playAchievementSound();
+    }
+
+    // アチーブメント音
+    function playAchievementSound() {
+      try {
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        // C-E-G和音（ドミソ）
+        [261.63, 329.63, 392.00].forEach((freq, i) => {
+          const oscillator = audioContext.createOscillator();
+          const gainNode = audioContext.createGain();
+          oscillator.connect(gainNode);
+          gainNode.connect(audioContext.destination);
+          oscillator.frequency.value = freq;
+          oscillator.type = 'sine';
+          gainNode.gain.setValueAtTime(0.1, audioContext.currentTime + i * 0.1);
+          gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + i * 0.1 + 0.5);
+          oscillator.start(audioContext.currentTime + i * 0.1);
+          oscillator.stop(audioContext.currentTime + i * 0.1 + 0.5);
+        });
+      } catch (err) {
+        console.warn('アチーブメント音声再生エラー:', err);
+      }
+    }
+
+    // アチーブメント一覧を表示
+    function showAchievementsList() {
+      const unlockedCount = Object.values(achievements).filter(a => a.unlocked).length;
+      const totalCount = Object.keys(achievements).length;
+
+      let html = `
+        <div class="achievements-modal">
+          <h3>アチーブメント (${unlockedCount}/${totalCount})</h3>
+          <div class="achievements-grid">
+            ${Object.values(achievements).map(achievement => `
+              <div class="achievement-item ${achievement.unlocked ? 'unlocked' : 'locked'}">
+                <div class="achievement-item-icon">${achievement.unlocked ? '🏆' : '🔒'}</div>
+                <div class="achievement-item-content">
+                  <div class="achievement-item-name">${escapeHtml(achievement.name)}</div>
+                  <div class="achievement-item-desc">${escapeHtml(achievement.description)}</div>
+                  ${achievement.unlocked && achievement.unlockedAt ? `<div class="achievement-item-date">獲得: ${new Date(achievement.unlockedAt).toLocaleDateString('ja-JP')}</div>` : ''}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          <button type="button" class="achievements-close-btn">閉じる</button>
+        </div>
+      `;
+
+      const modal = document.createElement('div');
+      modal.className = 'achievements-overlay';
+      modal.innerHTML = html;
+      document.body.appendChild(modal);
+
+      const closeBtn = modal.querySelector('.achievements-close-btn');
+      closeBtn?.addEventListener('click', () => {
+        document.body.removeChild(modal);
+      });
+
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+          document.body.removeChild(modal);
+        }
+      });
+    }
+
+    // コナミコマンドのイベントリスナー
+    document.addEventListener('keydown', (e) => {
+      const key = e.key;
+      if (key === KONAMI_CODE[konamiIndex]) {
+        konamiIndex++;
+        if (konamiIndex === KONAMI_CODE.length) {
+          // コナミコマンド成功！
+          konamiIndex = 0;
+          unlockAchievement('konamiCode');
+          activateKonamiEasterEgg();
+        }
+      } else {
+        konamiIndex = 0;
+      }
+    });
+
+    // コナミコマンド発動時の処理
+    function activateKonamiEasterEgg() {
+      // レトロなテーマを一時的に適用
+      document.body.classList.add('konami-mode');
+
+      // メッセージ表示
+      const message = document.createElement('div');
+      message.className = 'konami-message';
+      message.innerHTML = `
+        <div class="konami-message-content">
+          <h2>🎮 コナミコマンド発動！ 🎮</h2>
+          <p>隠し機能が解放されました</p>
+          <p>レトロモードが有効になりました</p>
+          <button type="button" class="konami-close-btn">閉じる</button>
+        </div>
+      `;
+      document.body.appendChild(message);
+
+      const closeBtn = message.querySelector('.konami-close-btn');
+      closeBtn?.addEventListener('click', () => {
+        document.body.removeChild(message);
+      });
+
+      // 5秒後に自動で閉じる
+      setTimeout(() => {
+        if (message.parentNode) {
+          document.body.removeChild(message);
+        }
+      }, 5000);
+
+      // レトロエフェクト音
+      playKonamiSound();
+    }
+
+    // コナミコマンド音
+    function playKonamiSound() {
+      try {
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        // ファミコン風の効果音
+        const notes = [523.25, 659.25, 783.99, 1046.50]; // C-E-G-C
+        notes.forEach((freq, i) => {
+          const oscillator = audioContext.createOscillator();
+          const gainNode = audioContext.createGain();
+          oscillator.connect(gainNode);
+          gainNode.connect(audioContext.destination);
+          oscillator.frequency.value = freq;
+          oscillator.type = 'square'; // ファミコン風の矩形波
+          gainNode.gain.setValueAtTime(0.2, audioContext.currentTime + i * 0.15);
+          gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + i * 0.15 + 0.3);
+          oscillator.start(audioContext.currentTime + i * 0.15);
+          oscillator.stop(audioContext.currentTime + i * 0.15 + 0.3);
+        });
+      } catch (err) {
+        console.warn('コナミコマンド音声再生エラー:', err);
+      }
+    }
+
+    // アチーブメントチェック（ポモドーロ完了時）
+    const originalOnPomodoroComplete = onPomodoroComplete;
+    onPomodoroComplete = function() {
+      originalOnPomodoroComplete.call(this);
+
+      const p = state.pomodoro;
+      if (p.mode === 'break' || p.mode === 'longBreak') {
+        // 作業セッション完了後のチェック
+        if (p.sessionCount === 1) {
+          unlockAchievement('firstPomodoro');
+        } else if (p.sessionCount === 10) {
+          unlockAchievement('pomodoro10');
+        } else if (p.sessionCount === 100) {
+          unlockAchievement('pomodoro100');
+        }
+
+        // 時間帯チェック
+        const now = new Date();
+        const hour = now.getHours();
+        if (hour < 6) {
+          unlockAchievement('earlyBird');
+        } else if (hour >= 23) {
+          unlockAchievement('nightOwl');
+        }
+      }
+    };
+
+    // アチーブメント読み込み
+    loadAchievements();
+
+    // グローバルに公開（デバッグ用）
+    window.kamuiShowAchievements = showAchievementsList;
+
   } catch(err) {
     console.error('TaskBoard init failed', err);
   }
